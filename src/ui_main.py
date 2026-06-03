@@ -130,26 +130,10 @@ class MainWindow(tk.Tk):
             "<Configure>",
             lambda e: self.catalog_canvas.itemconfig(self._catalog_window, width=e.width),
         )
+        self.catalog_inner.grid_columnconfigure(0, weight=1)
 
-        tk.Label(frame, text="Список товаров", bg=ACCENT_BG, font=(FONT_FAMILY, 12, "bold")).pack(anchor="w", padx=12)
-
-        cols = ("id", "name", "category", "price", "discount", "quantity", "sku")
-        headings = {
-            "id": "ID",
-            "name": "Наименование",
-            "category": "Категория",
-            "price": "Цена",
-            "discount": "Скидка %",
-            "quantity": "На складе",
-            "sku": "Артикул",
-        }
-        self.products_tree = ttk.Treeview(frame, columns=cols, show="headings", height=8)
-        for c in cols:
-            self.products_tree.heading(c, text=headings[c])
-            self.products_tree.column(c, width=100)
-        self.products_tree.column("name", width=280)
-        self.products_tree.pack(fill="x", padx=10, pady=(4, 10))
-        self.products_tree.bind("<<TreeviewSelect>>", self._on_product_select)
+        self._selected_product_pid = None
+        self._product_cards = {}
 
         if role == "admin":
             crud = ttk.Frame(frame)
@@ -181,14 +165,12 @@ class MainWindow(tk.Tk):
                 ttk.Label(form, text=text).grid(row=0, column=col * 2, sticky="w", padx=(0, 4))
                 ttk.Entry(form, textvariable=var, width=width).grid(row=0, column=col * 2 + 1, sticky="w", padx=(0, 8))
 
-    def _on_product_select(self, _event=None):
+    def _select_product_card(self, pid: int):
         if self.user.get("role") != "admin":
             return
-        sel = self.products_tree.selection()
-        if not sel:
-            return
-        vals = self.products_tree.item(sel[0])["values"]
-        pid = vals[0]
+        self._selected_product_pid = pid
+        for card_pid, card in self._product_cards.items():
+            card.configure(highlightbackground=ACCENT_COLOR if card_pid == pid else ACCENT_BG)
         conn = get_connection()
         row = conn.execute(
             "SELECT name, sku, price, quantity, discount_percent, category FROM products WHERE id=?",
@@ -237,26 +219,56 @@ class MainWindow(tk.Tk):
         for w in self.catalog_inner.winfo_children():
             w.destroy()
         self._catalog_photos.clear()
-        for i in self.products_tree.get_children():
-            self.products_tree.delete(i)
+        self._product_cards.clear()
+        self._selected_product_pid = None
 
         sql, params = self._products_query()
         conn = get_connection()
         rows = conn.execute(sql, params).fetchall()
         conn.close()
 
-        cols_in_row = 3
         for idx, r in enumerate(rows):
-            pid, name, price, qty, sku, image_file, discount, category, description = r
-            self.products_tree.insert(
-                "",
-                "end",
-                values=(pid, name, category or "", f"{price:.0f}", f"{discount:.0f}", qty, sku or ""),
-            )
-            row_i, col_i = divmod(idx, cols_in_row)
-            self._add_product_card(row_i, col_i, r)
+            self._add_product_card(idx, r)
 
-    def _add_product_card(self, row_i: int, col_i: int, product_row):
+    def _show_product_details(self, product_row):
+        pid, name, price, qty, sku, _image_file, discount, category, description = product_row
+        discount = float(discount or 0)
+        final_price = price * (1 - discount / 100) if discount else price
+
+        win = tk.Toplevel(self)
+        win.title(f"Товар — {name}")
+        win.configure(bg=MAIN_BG)
+        win.geometry("520x420")
+        win.minsize(400, 320)
+        set_window_icon(win)
+
+        tk.Label(
+            win,
+            text=name,
+            bg=MAIN_BG,
+            font=(FONT_FAMILY, 14, "bold"),
+            wraplength=480,
+            justify="left",
+        ).pack(anchor="w", padx=16, pady=(14, 8))
+
+        text = tk.Text(win, wrap="word", font=(FONT_FAMILY, 11), height=14, padx=8, pady=8)
+        text.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+        details = (
+            f"Описание:\n{description or 'Описание отсутствует.'}\n\n"
+            f"Артикул: {sku or '—'}\n"
+            f"Категория: {category or '—'}\n"
+            f"На складе: {qty}\n"
+            f"Цена: {price:,.0f} ₽\n"
+            f"Скидка: {discount:.0f}%\n"
+            f"Цена со скидкой: {final_price:,.0f} ₽\n"
+            f"ID: {pid}"
+        )
+        text.insert("1.0", details.replace(",", " "))
+        text.configure(state="disabled")
+
+        ttk.Button(win, text="Закрыть", command=win.destroy).pack(pady=(0, 12))
+
+    def _add_product_card(self, row_i: int, product_row):
         pid, name, price, qty, sku, image_file, discount, category, description = product_row
         discount = float(discount or 0)
         card_bg = product_card_bg(discount)
@@ -266,66 +278,120 @@ class MainWindow(tk.Tk):
             bg=card_bg,
             highlightbackground=ACCENT_BG,
             highlightthickness=2,
-            padx=8,
-            pady=8,
+            padx=12,
+            pady=12,
         )
-        card.grid(row=row_i, column=col_i, padx=10, pady=10, sticky="n")
+        card.grid(row=row_i, column=0, padx=10, pady=8, sticky="ew")
+        card.grid_columnconfigure(1, weight=1)
+        self._product_cards[pid] = card
 
-        photo = load_product_photo(card, image_file, size=(150, 110))
+        if self.user.get("role") == "admin":
+            card.configure(cursor="hand2")
+
+        def _bind_select(widget, product_id=pid):
+            if self.user.get("role") != "admin":
+                return
+            widget.bind("<Button-1>", lambda _e, p=product_id: self._select_product_card(p))
+            widget.configure(cursor="hand2")
+
+        left = tk.Frame(card, bg=card_bg)
+        left.grid(row=0, column=0, padx=(0, 14), sticky="ns")
+
+        photo = load_product_photo(left, image_file, size=(140, 105))
         if photo is not None:
             self._catalog_photos.append(photo)
-            tk.Label(card, image=photo, bg=card_bg).pack()
+            img_lbl = tk.Label(left, image=photo, bg=card_bg)
+            img_lbl.pack()
+            _bind_select(img_lbl)
         else:
-            tk.Label(card, text="Нет фото", bg=card_bg, font=(FONT_FAMILY, 10), width=18, height=6).pack()
+            tk.Label(left, text="Нет фото", bg=card_bg, font=(FONT_FAMILY, 10), width=16, height=6).pack()
+
+        middle = tk.Frame(card, bg=card_bg)
+        middle.grid(row=0, column=1, sticky="nsew")
 
         tk.Label(
-            card,
-            text=name[:50] + ("…" if len(name) > 50 else ""),
+            middle,
+            text=name,
             bg=card_bg,
-            font=(FONT_FAMILY, 11, "bold"),
-            wraplength=170,
+            font=(FONT_FAMILY, 12, "bold"),
+            anchor="w",
             justify="left",
-        ).pack(anchor="w", pady=(6, 2))
+        ).pack(anchor="w")
+
+        desc_text = (description or "Описание отсутствует.").strip()
+        tk.Label(
+            middle,
+            text=desc_text,
+            bg=card_bg,
+            font=(FONT_FAMILY, 11),
+            anchor="w",
+            justify="left",
+            wraplength=520,
+        ).pack(anchor="w", pady=(6, 4))
 
         final_price = price * (1 - discount / 100) if discount else price
         price_text = f"{final_price:,.0f} ₽".replace(",", " ")
+        price_row = tk.Frame(middle, bg=card_bg)
+        price_row.pack(anchor="w", pady=(4, 0))
         if discount > 0:
             old_text = f"{price:,.0f} ₽".replace(",", " ")
-            tk.Label(card, text=old_text, bg=card_bg, font=(FONT_FAMILY, 10), fg="#666666").pack(anchor="w")
-        tk.Label(card, text=price_text, bg=card_bg, font=(FONT_FAMILY, 13, "bold")).pack(anchor="w")
-
-        if discount > 0:
-            tk.Label(card, text=f"Скидка {discount:.0f}%", bg=card_bg, font=(FONT_FAMILY, 11)).pack(anchor="w")
+            tk.Label(price_row, text=old_text, bg=card_bg, font=(FONT_FAMILY, 10), fg="#666666").pack(side="left")
+            tk.Label(price_row, text="  ", bg=card_bg).pack(side="left")
+        tk.Label(price_row, text=price_text, bg=card_bg, font=(FONT_FAMILY, 13, "bold")).pack(side="left")
 
         tk.Label(
-            card,
-            text=f"{category or '—'}  |  На складе: {qty}",
+            middle,
+            text=f"{category or '—'}  |  Артикул: {sku or '—'}  |  На складе: {qty}",
             bg=card_bg,
             font=(FONT_FAMILY, 10),
-            wraplength=170,
+            anchor="w",
             justify="left",
-        ).pack(anchor="w", pady=(4, 0))
+        ).pack(anchor="w", pady=(6, 0))
 
         tk.Button(
-            card,
+            middle,
             text="Подробнее",
             bg=ACCENT_COLOR,
             activebackground=ACCENT_COLOR,
             font=(FONT_FAMILY, 10, "bold"),
             relief="raised",
-            command=lambda: messagebox.showinfo(
-                "Товар",
-                f"{name}\n\n{description or 'Описание отсутствует.'}\n\n"
-                f"Цена: {price:,.0f} ₽\nСкидка: {discount:.0f}%\n"
-                f"Артикул: {sku or '—'}\nКатегория: {category or '—'}",
-            ),
-        ).pack(anchor="w", pady=(8, 0))
+            command=lambda r=product_row: self._show_product_details(r),
+        ).pack(anchor="w", pady=(10, 0))
+
+        right = tk.Frame(card, bg=card_bg)
+        right.grid(row=0, column=2, padx=(16, 0), sticky="ne")
+
+        if discount > 0:
+            tk.Label(
+                right,
+                text=f"−{discount:.0f}%",
+                bg=ACCENT_COLOR,
+                fg="#000000",
+                font=(FONT_FAMILY, 16, "bold"),
+                padx=14,
+                pady=10,
+            ).pack(anchor="e")
+        else:
+            tk.Label(
+                right,
+                text="—",
+                bg=card_bg,
+                font=(FONT_FAMILY, 12),
+                fg="#888888",
+            ).pack(anchor="e")
+
+        for w in (card, left, middle, right):
+            _bind_select(w)
+        for child in middle.winfo_children():
+            if isinstance(child, tk.Frame):
+                _bind_select(child)
+                for sub in child.winfo_children():
+                    _bind_select(sub)
+            else:
+                _bind_select(child)
 
     def _selected_product_id(self):
-        sel = self.products_tree.selection()
-        if not sel:
-            return None
-        return self.products_tree.item(sel[0])["values"][0]
+        return self._selected_product_pid
 
     def _product_add(self):
         if self.user.get("role") != "admin":
@@ -358,7 +424,7 @@ class MainWindow(tk.Tk):
     def _product_edit_selected(self):
         pid = self._selected_product_id()
         if not pid:
-            messagebox.showwarning("Ошибка", "Выберите товар в таблице")
+            messagebox.showwarning("Ошибка", "Выберите товар в каталоге (клик по плашке)")
             return
         try:
             price = float(str(self.p_price.get()).replace(",", "."))
@@ -391,7 +457,7 @@ class MainWindow(tk.Tk):
     def _product_delete_selected(self):
         pid = self._selected_product_id()
         if not pid:
-            messagebox.showwarning("Ошибка", "Выберите товар")
+            messagebox.showwarning("Ошибка", "Выберите товар в каталоге (клик по плашке)")
             return
         if not messagebox.askyesno("Подтверждение", "Удалить товар?"):
             return
